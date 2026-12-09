@@ -23,9 +23,12 @@ jobs:
           for config in test/*.config.json; do
             name=$(basename "$config" .config.json)
             case "$name" in openapi32-*) continue ;; esac
-            node "$1/lib/index.js" -c "$config" -o "$2/$name/configured" > /dev/null 2>&1 || echo "$name configured failed" >> "$2/failures"
-            node "$1/lib/index.js" -c "$config" -o "$2/$name/everything" --services true --indexFile true --module true > /dev/null 2>&1 || echo "$name everything failed" >> "$2/failures"
-            node "$1/lib/index.js" -c "$config" -o "$2/$name/observables" --services true --indexFile true --promises false --enumStyle pascal > /dev/null 2>&1 || echo "$name observables failed" >> "$2/failures"
+            # The tests import the JSON next to them, and several configs have inputs relative to test/
+            input="test/$name.json"
+            if [ ! -f "$input" ]; then input="test/$(basename "$(jq -r .input "$config")")"; fi
+            node "$1/lib/index.js" -c "$config" -i "$input" -o "$2/$name/configured" > /dev/null 2>&1 || echo "$name configured failed" >> "$2/failures"
+            node "$1/lib/index.js" -c "$config" -i "$input" -o "$2/$name/everything" --services true --indexFile true --module true > /dev/null 2>&1 || echo "$name everything failed" >> "$2/failures"
+            node "$1/lib/index.js" -c "$config" -i "$input" -o "$2/$name/observables" --services true --indexFile true --promises false --enumStyle pascal > /dev/null 2>&1 || echo "$name observables failed" >> "$2/failures"
           done
         }
         mkdir -p /tmp/gen/base /tmp/gen/head
