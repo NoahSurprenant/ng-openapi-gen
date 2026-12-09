@@ -1,0 +1,140 @@
+# Checks the generated clients with every supported Angular version. Fork only, not meant to be merged.
+# One job generates clients from every test description (OpenAPI 3.0, 3.1 and 3.2). Then, for each Angular major,
+# an application created by its own CLI type-checks them all with the strict settings of `ng new` plus unused
+# locals / parameters, and builds main.ts, which runs the 3.2 clients in Chrome with the XHR and the fetch backends.
+name: angular-matrix
+
+on:
+  push:
+    branches: [ verify-3.2 ]
+  workflow_dispatch:
+
+concurrency:
+  group: angular-matrix-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 22.x
+    - run: npm ci && npm run compile
+    - name: Generate a client from every test description
+      run: .github/angular-matrix/generate.sh "$RUNNER_TEMP/api"
+    - uses: actions/upload-artifact@v4
+      with:
+        name: generated
+        path: ${{ runner.temp }}/api
+
+  angular:
+    needs: generate
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        # The Node.js version is one the CLI of each major supports
+        - { angular: 16, node: 18 }
+        - { angular: 17, node: 20 }
+        - { angular: 18, node: 20 }
+        - { angular: 19, node: 22 }
+        - { angular: 20, node: 22 }
+        - { angular: 21, node: 24 }
+        - { angular: 22, node: 24 }
+    name: angular ${{ matrix.angular }}
+    env:
+      NG_CLI_ANALYTICS: 'false'
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-node@v4
+      with:
+        node-version: ${{ matrix.node }}
+    - name: Create an application with the CLI of Angular ${{ matrix.angular }}
+      working-directory: ${{ runner.temp }}
+      run: |
+        options=(--defaults --interactive=false --skip-git --skip-tests --style=css --routing=false --package-manager=npm)
+        if [ ${{ matrix.angular }} -ge 17 ]; then options+=(--ssr=false); fi
+        npx -y @angular/cli@${{ matrix.angular }} new app "${options[@]}"
+        cd app
+        node -p '`Node ${process.version}, Angular ${require("@angular/core/package.json").version}, TypeScript ${require("typescript/package.json").version}, RxJS ${require("rxjs/package.json").version}`' | tee versions.txt
+        cat tsconfig.json
+    - uses: actions/download-artifact@v4
+      with:
+        name: generated
+        path: ${{ runner.temp }}/app/src/api
+    - name: Type-check every generated client (ngc, strict)
+      working-directory: ${{ runner.temp }}/app
+      run: |
+        cat > tsconfig.check.json <<'JSON'
+        {
+          "extends": "./tsconfig.json",
+          "compilerOptions": { "outDir": "./out-check", "noUnusedLocals": true, "noUnusedParameters": true },
+          "files": [],
+          "include": ["src/api/**/*.ts"]
+        }
+        JSON
+        npx ngc -p tsconfig.check.json > check.log 2>&1 || true
+        node "$GITHUB_WORKSPACE/.github/angular-matrix/check-summary.mjs" check.log src/api/generation.txt check.json | tee -a "$GITHUB_STEP_SUMMARY"
+    - name: Build the runtime tests
+      if: success() || failure()
+      working-directory: ${{ runner.temp }}/app
+      run: |
+        cp "$GITHUB_WORKSPACE/.github/angular-matrix/main.ts" src/main.ts
+        npx ng build --configuration development
+        dirname "$(find dist -name index.html | head -1)" > dist-dir.txt
+        cat dist-dir.txt
+    - uses: actions/setup-node@v4
+      if: success() || failure()
+      with:
+        node-version: 24
+    - name: Run them in Chrome with the XHR and fetch backends
+      if: success() || failure()
+      working-directory: ${{ runner.temp }}
+      run: |
+        mkdir runner && cd runner && npm init -y > /dev/null && npm install --no-audit --no-fund playwright-core@1 > /dev/null
+        cp "$GITHUB_WORKSPACE/.github/angular-matrix/server.mjs" .
+        app="$RUNNER_TEMP/app"
+        node server.mjs "$app/$(cat "$app/dist-dir.txt")" "$app/runtime.json"
+    - name: Result
+      if: success() || failure()
+      working-directory: ${{ runner.temp }}/app
+      run: |
+        node -e '
+          const fs = require("fs");
+          const read = f => { try { return JSON.parse(fs.readFileSync(f, "utf8")); } catch { return null; } };
+          const check = read("check.json"), runtime = read("runtime.json");
+          const typecheck = !check ? "not run" : check.rows.filter(r => r.errorCount > 0).map(r => `${r.name}: ${r.errorCount}`).join(", ") || "all ok";
+          const count = b => !runtime || !runtime.results ? "not run" : `${runtime.results.filter(r => r.backend === b && r.ok).length}/${runtime.tests.length}`;
+          const result = { angular: "${{ matrix.angular }}", versions: fs.readFileSync("versions.txt", "utf8").trim(), typecheck, xhr: count("xhr"), fetch: count("fetch") };
+          fs.writeFileSync("result.json", JSON.stringify(result));
+          console.log(JSON.stringify(result, null, 2));'
+    - uses: actions/upload-artifact@v4
+      if: success() || failure()
+      with:
+        name: result-${{ matrix.angular }}
+        path: |
+          ${{ runner.temp }}/app/result.json
+          ${{ runner.temp }}/app/check.log
+          ${{ runner.temp }}/app/runtime.json
+
+  summary:
+    needs: angular
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/download-artifact@v4
+      with:
+        pattern: result-*
+    - name: Matrix
+      run: |
+        {
+          echo '| Angular | Versions | Type-check errors | XHR | fetch |'
+          echo '| --- | --- | --- | --- | --- |'
+          for f in result-*/result.json; do
+            node -e 'const r = require(process.argv[1]); console.log(`| ${r.angular} | ${r.versions} | ${r.typecheck} | ${r.xhr} | ${r.fetch} |`)' "$PWD/$f"
+          done
+        } | tee -a "$GITHUB_STEP_SUMMARY"
