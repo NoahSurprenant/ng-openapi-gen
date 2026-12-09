@@ -80,7 +80,7 @@ jobs:
         cat > tsconfig.check.json <<'JSON'
         {
           "extends": "./tsconfig.json",
-          "compilerOptions": { "rootDir": "./src", "outDir": "./out-check", "noUnusedLocals": true, "noUnusedParameters": true },
+          "compilerOptions": { "rootDir": "./src", "outDir": "./out-check", "types": [], "noUnusedLocals": true, "noUnusedParameters": true },
           "files": [],
           "include": ["src/api/**/*.ts"]
         }
