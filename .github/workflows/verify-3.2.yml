@@ -1,0 +1,69 @@
+# Checks for reviewing the OpenAPI 3.2 change. Not meant to be merged.
+name: verify-3.2
+
+on:
+  push:
+    branches: [ verify-3.2 ]
+
+jobs:
+  identical-output:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 22.x
+    - run: npm install && npm run compile
+    - run: git worktree add ../base origin/master && cd ../base && npm install && npm run compile
+    - name: Output for the existing 3.0 / 3.1 descriptions is byte-identical
+      run: |
+        generate() {
+          for config in test/*.config.json; do
+            name=$(basename "$config" .config.json)
+            case "$name" in openapi32-*) continue ;; esac
+            node "$1/lib/index.js" -c "$config" -o "$2/$name/configured" > /dev/null 2>&1 || echo "$name configured failed" >> "$2/failures"
+            node "$1/lib/index.js" -c "$config" -o "$2/$name/everything" --services true --indexFile true --module true > /dev/null 2>&1 || echo "$name everything failed" >> "$2/failures"
+            node "$1/lib/index.js" -c "$config" -o "$2/$name/observables" --services true --indexFile true --promises false --enumStyle pascal > /dev/null 2>&1 || echo "$name observables failed" >> "$2/failures"
+          done
+        }
+        mkdir -p /tmp/gen/base /tmp/gen/head
+        generate ../base/dist /tmp/gen/base
+        generate dist /tmp/gen/head
+        echo "Generated files: $(find /tmp/gen/base -name '*.ts' | wc -l) with master, $(find /tmp/gen/head -name '*.ts' | wc -l) with the branch"
+        echo "Generations failing on both sides:"; cat /tmp/gen/head/failures || true
+        diff -r /tmp/gen/base /tmp/gen/head && echo "IDENTICAL"
+
+  tests-fail-without-change:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 22.x
+    - name: Master with only the new tests (and their dev dependencies)
+      run: |
+        head=$(git rev-parse HEAD)
+        git checkout -q origin/master
+        git checkout -q "$head" -- 'test/openapi32-*' package.json package-lock.json
+        npm install
+    - name: Every new test file fails on master
+      run: |
+        for spec in test/openapi32-*.spec.ts; do
+          if npx vitest run "$spec" > /dev/null 2>&1; then echo "UNEXPECTED PASS $spec"; exit 1; fi
+          echo "fails as expected: $spec"
+        done
+    - name: And still fail when master merely accepts 3.2
+      run: |
+        sed -i 's/\^3\\\.(0|1)/^3\\.(0|1|2)/' lib/ng-openapi-gen.ts
+        grep -n 'const versionRegex' lib/ng-openapi-gen.ts
+        npx vitest run openapi32 > /tmp/result.txt 2>&1 || true
+        grep -E '✓|✗|×|Test Files|Tests ' /tmp/result.txt | sed 's/\x1b\[[0-9;]*m//g'
+        for spec in test/openapi32-*.spec.ts; do
+          case "$spec" in *version*) continue ;; esac
+          if npx vitest run "$spec" > /dev/null 2>&1; then echo "UNEXPECTED PASS $spec"; exit 1; fi
+          echo "fails as expected: $spec"
+        done
