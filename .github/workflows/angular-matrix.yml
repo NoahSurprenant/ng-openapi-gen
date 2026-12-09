@@ -13,6 +13,11 @@ concurrency:
   group: angular-matrix-${{ github.ref }}
   cancel-in-progress: true
 
+defaults:
+  run:
+    # With pipefail, unlike the default shell
+    shell: bash
+
 jobs:
   generate:
     runs-on: ubuntu-latest
@@ -39,13 +44,15 @@ jobs:
         include:
         # The Node.js version is one the CLI of each major supports
         - { angular: 16, node: 18 }
+        # The oldest TypeScript supported by Angular 16
+        - { angular: 16, node: 18, typescript: 4.9.5 }
         - { angular: 17, node: 20 }
         - { angular: 18, node: 20 }
         - { angular: 19, node: 22 }
         - { angular: 20, node: 22 }
         - { angular: 21, node: 24 }
         - { angular: 22, node: 24 }
-    name: angular ${{ matrix.angular }}
+    name: angular ${{ matrix.angular }}${{ matrix.typescript && format(' with TypeScript {0}', matrix.typescript) || '' }}
     env:
       NG_CLI_ANALYTICS: 'false'
     steps:
@@ -60,6 +67,7 @@ jobs:
         if [ ${{ matrix.angular }} -ge 17 ]; then options+=(--ssr=false); fi
         npx -y @angular/cli@${{ matrix.angular }} new app "${options[@]}"
         cd app
+        if [ -n "${{ matrix.typescript }}" ]; then npm install --no-audit --no-fund -D typescript@${{ matrix.typescript }}; fi
         node -p '`Node ${process.version}, Angular ${require("@angular/core/package.json").version}, TypeScript ${require("typescript/package.json").version}, RxJS ${require("rxjs/package.json").version}`' | tee versions.txt
         cat tsconfig.json
     - uses: actions/download-artifact@v4
@@ -72,7 +80,7 @@ jobs:
         cat > tsconfig.check.json <<'JSON'
         {
           "extends": "./tsconfig.json",
-          "compilerOptions": { "outDir": "./out-check", "noUnusedLocals": true, "noUnusedParameters": true },
+          "compilerOptions": { "rootDir": "./src", "outDir": "./out-check", "noUnusedLocals": true, "noUnusedParameters": true },
           "files": [],
           "include": ["src/api/**/*.ts"]
         }
@@ -83,6 +91,8 @@ jobs:
       if: success() || failure()
       working-directory: ${{ runner.temp }}/app
       run: |
+        # Only the 3.2 clients are used. Since Angular 20 the application compiles every file under src/
+        find src/api -mindepth 1 -maxdepth 1 -type d ! -name 'openapi32-*' -exec rm -rf {} +
         cp "$GITHUB_WORKSPACE/.github/angular-matrix/main.ts" src/main.ts
         npx ng build --configuration development
         dirname "$(find dist -name index.html | head -1)" > dist-dir.txt
@@ -107,15 +117,16 @@ jobs:
           const fs = require("fs");
           const read = f => { try { return JSON.parse(fs.readFileSync(f, "utf8")); } catch { return null; } };
           const check = read("check.json"), runtime = read("runtime.json");
-          const typecheck = !check ? "not run" : check.rows.filter(r => r.errorCount > 0).map(r => `${r.name}: ${r.errorCount}`).join(", ") || "all ok";
+          const failing = !check ? [] : check.rows.filter(r => r.errorCount > 0).map(r => `${r.name}: ${r.errorCount}`).concat(check.other ? [`not in a client: ${check.other}`] : []);
+          const typecheck = !check ? "not run" : failing.join(", ") || "all ok";
           const count = b => !runtime || !runtime.results ? "not run" : `${runtime.results.filter(r => r.backend === b && r.ok).length}/${runtime.tests.length}`;
-          const result = { angular: "${{ matrix.angular }}", versions: fs.readFileSync("versions.txt", "utf8").trim(), typecheck, xhr: count("xhr"), fetch: count("fetch") };
+          const result = { angular: "${{ matrix.angular }}${{ matrix.typescript && format(' (TS {0})', matrix.typescript) || '' }}", versions: fs.readFileSync("versions.txt", "utf8").trim(), typecheck, xhr: count("xhr"), fetch: count("fetch") };
           fs.writeFileSync("result.json", JSON.stringify(result));
           console.log(JSON.stringify(result, null, 2));'
     - uses: actions/upload-artifact@v4
       if: success() || failure()
       with:
-        name: result-${{ matrix.angular }}
+        name: result-${{ matrix.angular }}-${{ matrix.typescript || 'default' }}
         path: |
           ${{ runner.temp }}/app/result.json
           ${{ runner.temp }}/app/check.log
